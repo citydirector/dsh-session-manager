@@ -25,7 +25,7 @@ import { diagnose, trimTail, compactOffline, estTokens } from '../src/tail.mjs'
 import { findHomes, normalizeHome, rememberHome } from '../src/discover.mjs'
 import { assertQuiescent, withLock } from '../src/guard.mjs'
 import { IS_SEA } from '../src/runtime.mjs'
-import { tags, withChildren } from '../src/view.mjs'
+import { tags, withChildren, kindsText, rootsOf, cutChildren, tailCandidate } from '../src/view.mjs'
 import {
   isEmptySession, trashSessions, listTrash, restoreFromTrash, purgeTrash, setArchived,
   findLoops, cleanLoops, repairFrames, listLogBackups, restoreLog, findInstall, targetVersion, needsUpgrade, runMigrator,
@@ -49,6 +49,7 @@ const HELP = `dsm —— DeepSeek Harness 独立会话管理器（离线，不�
   dsm upgrade               把旧代际会话升级到当前代际（调用 DSH 自带迁移器）
   dsm empty                 找出空会话并移入回收站
   dsm archive <会话...>     归档 / dsm unarchive <会话...> 取消归档 / dsm archived 列出已归档
+                            （子代理会话和侧边对话随父会话一起归档 / 取消归档）
   dsm trash <会话...>       移入回收站 / dsm restore [条目...] / dsm purge [--older-than 天]
   dsm archived [rm <会话...>|rm all] [--purge]
                             列出已归档会话；rm 删除选中的或全部（默认进回收站，--purge 彻底删除）
@@ -240,21 +241,39 @@ async function cmdArchive(home, archived) {
     printRows(pool)
     pick = await pickMany(pool, archived ? '\n归档哪些' : '\n取消归档哪些')
   }
+  if (!archived) {
+    // 随父归档的子会话不能单独取消：它没在账里，跟着父会话走
+    const picked = new Set(pick.map((s) => s.id))
+    const follow = pick.filter((s) => s.archivedBy && !picked.has(s.archivedBy))
+    for (const s of follow) {
+      const p = sessions.find((x) => x.id === s.archivedBy)
+      console.log(`  · 「${cut(s.title ?? s.id, 30)}」是随父会话「${cut(p?.title ?? s.archivedBy, 30)}」归档的，要取消请对父会话操作。`)
+    }
+    pick = pick.filter((s) => !s.archivedBy)
+  }
   if (!pick.length) return
+  // 与 DSH 一致：账里只写（或只摘）所选的「根」会话，子代理会话和侧边对话随父会话归档 / 取消归档
+  const roots = rootsOf(sessions, pick)
+  const full = withChildren(sessions, roots)
+  const along = kindsText(full.slice(roots.length))
+  if (along) {
+    console.log(roots.map((s) => `  - ${s.title ?? s.id}`).join('\n'))
+    if (!(await confirm(`${archived ? '归档' : '取消归档'}这 ${roots.length} 个会话（连同 ${along}）？`))) return
+  }
+  // 取消归档时，子会话若曾被单独归档过（账里有自己的 id），也一并摘掉，才算真正跟随
+  const ids = archived ? roots.map((s) => s.id) : full.map((s) => s.id)
   await mutate(home, () => {
-    const n = setArchived(home, pick.map((s) => s.id), archived)
-    console.log(`${archived ? '已归档' : '已取消归档'} ${n} 个。下次启动 DSH 生效。`)
+    setArchived(home, ids, archived)
+    console.log(`${archived ? '已归档' : '已取消归档'} ${roots.length} 个${along ? `（连同 ${along}）` : ''}。下次启动 DSH 生效。`)
   })
 }
 
 /** 删除一组会话：默认进回收站；purge=true 则进回收站后立即清掉（不可恢复）。 */
 async function deleteSessions(home, all, pick, purge) {
+  pick = rootsOf(all, pick) // 父子都选中时，子会话按「连同」计数
   const full = withChildren(all, pick)
-  const extra = full.slice(pick.length)
-  const sides = extra.filter((s) => s.header?.origin === 'side').length
-  const kids = extra.length - sides
   console.log(pick.map((s) => `  - ${s.title ?? s.id}`).join('\n'))
-  const along = [kids && `${kids} 个子代理会话`, sides && `${sides} 个侧边对话`].filter(Boolean).join('、')
+  const along = kindsText(full.slice(pick.length))
   const what = `这 ${pick.length} 个会话${along ? `（连同 ${along}）` : ''}`
   if (!(await confirm(purge ? `彻底删除${what}？删除后无法恢复` : `把${what}移入回收站？（可恢复）`))) return
   await mutate(home, () => {
@@ -349,7 +368,8 @@ async function cmdUndo(home) {
 
 async function cmdTail(home) {
   const { sessions } = scan(home)
-  const v4 = sessions.filter((s) => !s.broken && s.latest?.version === 4 && !s.header?.parentSession)
+  // 侧边对话也是用户自己的对话，可以修；子代理会话不列
+  const v4 = sessions.filter(tailCandidate)
   let s
   if (pos.length) s = resolveSel(v4, pos)[0]
   else {
@@ -379,10 +399,11 @@ async function cmdTail(home) {
   const plan = []
   if (doTrim) plan.push(`截掉第 ${keep} 轮之后的 ${last - keep} 轮`)
   if (doCompact) plan.push(`把较早的轮次离线压缩成一条检查点（约 ${(keptCtx / 10000).toFixed(0)} 万 → 十几万 token，保留最近几轮原文）`)
-  // 截掉的轮次里新开的子代理会话
+  // 截掉的轮次里新开的子代理会话和侧边对话（连同它们自己的子会话）
   const cutTime = doTrim ? evs[d.turns.find((t) => t.turn === keep).end].time : Infinity
-  const orphans = sessions.filter((c) => c.header?.parentSession === s.id && (c.header?.createdAt ?? 0) > cutTime)
-  if (orphans.length) plan.push(`把截掉的轮次里开出的 ${orphans.length} 个子代理会话移入回收站`)
+  const orphans = cutChildren(sessions, s, cutTime)
+  const orphanText = kindsText(orphans)
+  if (orphans.length) plan.push(`把截掉的轮次里开出的 ${orphanText}移入回收站`)
   console.log(`\n计划：\n  - ${plan.join('\n  - ')}`)
   if (!(await confirm('执行？（自动备份，可用「撤销上次日志修改」恢复）'))) return
   await mutate(home, () => {
@@ -392,7 +413,7 @@ async function cmdTail(home) {
       const r = compactOffline(home, s, { stamp: `${stamp}-c` })
       console.log(`  ✓ 压缩：较早的 ${r.compactedTurns} 轮 → 检查点，保留最近 ${r.keptTurns} 轮原文；上下文约 ${(r.beforeTokens / 10000).toFixed(1)} 万 → ${(r.afterTokens / 10000).toFixed(1)} 万 token`)
     }
-    if (orphans.length) { trashSessions(home, orphans, { stamp, reason: 'tail' }); console.log(`  ✓ ${orphans.length} 个子代理会话已移入回收站`) }
+    if (orphans.length) { trashSessions(home, orphans, { stamp, reason: 'tail' }); console.log(`  ✓ ${orphanText}已移入回收站`) }
     console.log('完成。打开 DSH 后，先在模型菜单确认用的是现在可用的模型，再继续对话。')
   })
 }

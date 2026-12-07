@@ -11,7 +11,7 @@ A **standalone session manager** for DeepSeek Harness (DSH): an offline command-
 | List sessions | Lists sessions across every workspace: title, last used, directory, size, and archived / pinned / sub-agent (`子`) / side chat (`侧`, DSH 0.2.3-alpha+) / old generation / hidden-by-DSH flags |
 | Upgrade old sessions | Brings v0 / v2 / v3 sessions up to the current generation (v4) with **DSH's own migrator**, leaving the old files as they were |
 | Clean up empty sessions | Finds sessions that were created but never got a message, and moves them to the trash |
-| Archive / unarchive | Uses DSH's own archive set (`archivedSessionIds`), leaving logs and workspace slots alone; archived sessions can be listed on their own and deleted selectively or all at once |
+| Archive / unarchive | Uses DSH's own archive set (`archivedSessionIds`), leaving logs and workspace slots alone; a session's sub-agent sessions and side chats follow it in and out of the archive (tagged `随父归档`), while archiving just a side chat leaves its parent alone; archived sessions can be listed on their own and deleted selectively or all at once |
 | Trash | Move in, restore (back to the original workspace slot, with archive / pin flags), purge; a session's sub-agent sessions and side chats go along with it |
 | Clean loops | Cuts `Go. Emit. Let me write.`-style loops already committed to the history (the same detection rules as [dsh-loop-rescue](https://github.com/citydirector/dsh-loop-rescue)) |
 | Repair broken tails | Trims trailing turns that are only errors and retries, and compacts offline when the context is still too large, so a session that overflows on every retry can carry on |
@@ -88,8 +88,10 @@ Typical symptom: the session grew long, and after a model switch or a context pl
 
 `dsm tail` lists how the last dozen or so turns ended (completed / aborted / errored), with reply counts and sizes, suggests a cut point (the last turn where the model really produced a reply), and then:
 
-1. **Trim:** turns after that point that hold only errors, retries and empty aborts are cut off whole (the log is truncated at the tail, so seqs stay contiguous). Sub-agent sessions opened in those turns go to the trash with them.
+1. **Trim:** turns after that point that hold only errors, retries and empty aborts are cut off whole (the log is truncated at the tail, so seqs stay contiguous). Sub-agent sessions and side chats opened in those turns (and their own children) go to the trash with them, counted separately in the plan.
 2. **Compact offline:** if the estimated context is still above about 250k tokens after trimming, it calls no model at all. Using DSH's own compaction events (`compaction/start → compaction/summary → checkpoint user/message (surface replace) → compaction/end`), it replaces the older turns with one extractive checkpoint: each turn's user request, the assistant's final reply, and the files written. The most recent turns (about 120k tokens) stay verbatim. Not a word of the full log is deleted; you can still scroll back through the history in DSH.
+
+Side chats are user conversations, so they can be repaired with `dsm tail` like any other session; sub-agent sessions are not offered.
 
 Both steps back up the original log and projection cache first, and `dsm undo` restores them. Before overwriting, undo checks whether DSH has appended to the log since dsm wrote it, warns with the event counts, and always saves the current log as a new backup, so an undo can itself be undone. Verified on DSH 0.2.1 and 0.2.2-rc.4: the repaired session resumes normally, and the next request carries only the system prompt, the checkpoint and the kept turns.
 
@@ -108,6 +110,7 @@ Both steps back up the original log and projection cache first, and `dsm undo` r
 
 1. **`session.v4.jsonl.zstd` is a multi-frame file:** the header is one frame, and every append adds another. Node's `zlib.zstdDecompressSync` **decodes only the first frame**, so reading with it gets you just the header line. This tool decodes frame by frame.
 2. **The first frame must be exactly one header line:** when listing sessions DSH decodes and checks only the first frame, and if it fails the session is treated as corrupt: **not shown, no error**. Writing a whole log back as a single frame (as many third-party tools do) makes the session "disappear"; `dsm repair` brings it back.
+3. **Archive follows the parent, the way DSH does it:** when DSH archives a session it writes only that session's id to `archivedSessionIds`. Its sub-agent sessions are blocked through the archive gate, which walks the `subagent` lineage in the log headers, and side chats only open from the parent's sidebar, which an archived parent no longer offers. dsm does the same: it writes only the session you picked, shows its sub-agent sessions and side chats as archived along with it (`随父归档`), and on unarchive also clears any of those children that had been archived on their own, so a parent archived in dsm unarchives cleanly in DSH, and the other way round. Historical ordinary forks that only carry `parentSession` (no `origin`) are independent conversations in DSH and are not taken along by archive, trash or tail.
 
 ## Development
 

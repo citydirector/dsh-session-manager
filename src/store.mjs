@@ -12,6 +12,7 @@ import { join, resolve, dirname, basename } from 'node:path'
 import { homedir } from 'node:os'
 import { createHash } from 'node:crypto'
 import * as zlib from 'node:zlib'
+import { inheritArchived } from './view.mjs'
 
 /** 与 DSH-build 启动器同一口径：session[.N][.vM].jsonl[.zstd]，无 vM 视为 0。 */
 export const GENERATION = /^session(\.[0-9]+)?(?:\.v([0-9]+))?\.jsonl(\.zstd)?$/i
@@ -209,6 +210,8 @@ export function scan(home, { withText = false } = {}) {
       })
     }
   }
+  // 父会话归档了，它的子代理会话和侧边对话也算归档（随父归档，账里不写）
+  inheritArchived(sessions)
   return { ws, sessions: sessions.sort((a, b) => b.mtime - a.mtime) }
 }
 function isDir(p) { try { return statSync(p).isDirectory() } catch { return false } }
