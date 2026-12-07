@@ -8,11 +8,11 @@ A **standalone session manager** for DeepSeek Harness (DSH): an offline command-
 
 | Feature | What it does |
 |---|---|
-| List sessions | Lists sessions across every workspace: title, last used, directory, size, and archived / pinned / sub-agent / old generation / hidden-by-DSH flags |
+| List sessions | Lists sessions across every workspace: title, last used, directory, size, and archived / pinned / sub-agent (`子`) / side chat (`侧`, DSH 0.2.3-alpha+) / old generation / hidden-by-DSH flags |
 | Upgrade old sessions | Brings v0 / v2 / v3 sessions up to the current generation (v4) with **DSH's own migrator**, leaving the old files as they were |
 | Clean up empty sessions | Finds sessions that were created but never got a message, and moves them to the trash |
 | Archive / unarchive | Uses DSH's own archive set (`archivedSessionIds`), leaving logs and workspace slots alone; archived sessions can be listed on their own and deleted selectively or all at once |
-| Trash | Move in, restore (back to the original workspace slot, with archive / pin flags), purge |
+| Trash | Move in, restore (back to the original workspace slot, with archive / pin flags), purge; a session's sub-agent sessions and side chats go along with it |
 | Clean loops | Cuts `Go. Emit. Let me write.`-style loops already committed to the history (the same detection rules as [dsh-loop-rescue](https://github.com/citydirector/dsh-loop-rescue)) |
 | Repair broken tails | Trims trailing turns that are only errors and retries, and compacts offline when the context is still too large, so a session that overflows on every retry can carry on |
 | Repair hidden sessions | DSH silently hides a session whose compressed frame layout it doesn't accept, treating it as corrupt; rewriting it in DSH's format brings it back |

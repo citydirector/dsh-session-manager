@@ -25,6 +25,7 @@ import { diagnose, trimTail, compactOffline, estTokens } from '../src/tail.mjs'
 import { findHomes, normalizeHome, rememberHome } from '../src/discover.mjs'
 import { assertQuiescent, withLock } from '../src/guard.mjs'
 import { IS_SEA } from '../src/runtime.mjs'
+import { tags, withChildren } from '../src/view.mjs'
 import {
   isEmptySession, trashSessions, listTrash, restoreFromTrash, purgeTrash, setArchived,
   findLoops, cleanLoops, repairFrames, listLogBackups, restoreLog, findInstall, targetVersion, needsUpgrade, runMigrator,
@@ -95,16 +96,6 @@ const done = async (code = 0) => {
 const fmtTime = (t) => (t ? new Date(t).toLocaleString('zh-CN', { hour12: false }) : '?')
 const fmtSize = (b) => (b >= 1 << 20 ? `${(b / (1 << 20)).toFixed(1)}MB` : b >= 1024 ? `${(b / 1024).toFixed(0)}KB` : `${b}B`)
 const cut = (s, n) => { s = String(s ?? ''); return s.length > n ? `${s.slice(0, n - 1)}…` : s }
-function tags(s, extra = []) {
-  const t = []
-  if (s.broken) t.push('损坏')
-  if (s.badFrame) t.push('被DSH隐藏')
-  if (s.archived) t.push('归档')
-  if (s.pinned) t.push('置顶')
-  if (s.header?.origin === 'subagent') t.push('子')
-  if (s.latest && s.latest.version < 4) t.push(`v${s.latest.version}`)
-  return [...t, ...extra].join(',')
-}
 function printRows(list, extra = () => []) {
   list.forEach((s, i) => {
     const tg = tags(s, extra(s))
@@ -256,22 +247,15 @@ async function cmdArchive(home, archived) {
   })
 }
 
-/** 连同子代理会话一起（子代理日志头部的 parentSession 指向父会话）。 */
-function withChildren(all, pick) {
-  const ids = new Set(pick.map((s) => s.id)); const out = [...pick]
-  for (let grew = true; grew;) {
-    grew = false
-    for (const s of all) if (!ids.has(s.id) && ids.has(s.header?.parentSession)) { ids.add(s.id); out.push(s); grew = true }
-  }
-  return out
-}
-
 /** 删除一组会话：默认进回收站；purge=true 则进回收站后立即清掉（不可恢复）。 */
 async function deleteSessions(home, all, pick, purge) {
   const full = withChildren(all, pick)
-  const kids = full.length - pick.length
+  const extra = full.slice(pick.length)
+  const sides = extra.filter((s) => s.header?.origin === 'side').length
+  const kids = extra.length - sides
   console.log(pick.map((s) => `  - ${s.title ?? s.id}`).join('\n'))
-  const what = `这 ${pick.length} 个会话${kids ? `（连同 ${kids} 个子代理会话）` : ''}`
+  const along = [kids && `${kids} 个子代理会话`, sides && `${sides} 个侧边对话`].filter(Boolean).join('、')
+  const what = `这 ${pick.length} 个会话${along ? `（连同 ${along}）` : ''}`
   if (!(await confirm(purge ? `彻底删除${what}？删除后无法恢复` : `把${what}移入回收站？（可恢复）`))) return
   await mutate(home, () => {
     const r = trashSessions(home, full)
