@@ -20,15 +20,16 @@
  */
 import { createInterface } from 'node:readline/promises'
 import { join } from 'node:path'
-import { scan, timestamp, checkWritten, readLog } from '../src/store.mjs'
-import { diagnose, trimTail, compactOffline, estTokens } from '../src/tail.mjs'
+import { scan, timestamp, checkWritten } from '../src/store.mjs'
+import { diagnoseLog, diagnoseEvents, trimTail, compactOffline, estTokens } from '../src/tail.mjs'
 import { findHomes, normalizeHome, rememberHome } from '../src/discover.mjs'
 import { assertQuiescent, withLock } from '../src/guard.mjs'
+import { getHeapStatistics } from 'node:v8'
 import { IS_SEA } from '../src/runtime.mjs'
 import { tags, withChildren, kindsText, rootsOf, cutChildren, tailCandidate } from '../src/view.mjs'
 import {
   isEmptySession, trashSessions, listTrash, restoreFromTrash, purgeTrash, setArchived,
-  findLoops, cleanLoops, repairFrames, listLogBackups, restoreLog, findInstall, targetVersion, needsUpgrade, runMigrator,
+  countLoops, cleanLoops, repairFrames, listLogBackups, restoreLog, findInstall, targetVersion, needsUpgrade, runMigrator,
 } from '../src/ops.mjs'
 
 // ---------------- 环境 ----------------
@@ -41,6 +42,8 @@ import {
 }
 
 // ---------------- 参数 ----------------
+/** 与 package.json 的 version 保持一致（test/memory.spec.mjs 会核对）。 */
+export const VERSION = '0.4.4'
 const argv = process.argv.slice(2)
 const HELP = `dsm —— DeepSeek Harness 独立会话管理器（离线，不是插件）。
 
@@ -59,7 +62,7 @@ const HELP = `dsm —— DeepSeek Harness 独立会话管理器（离线，不�
   dsm repair                修复因压缩帧布局不对而被 DSH 隐藏的会话
 
 <会话> 可以是列表序号、会话 ID（前缀即可）或标题关键字。
-通用选项：--home <数据目录>  --dry-run  --yes  --force（跳过 DSH 运行检测，不推荐）
+通用选项：--home <数据目录>  --dry-run  --yes  --force（跳过 DSH 运行检测，不推荐）  --version
  `
 
 const VALUE_FLAGS = new Set(['--home', '--older-than', '--migrator', '--keep-turn'])
@@ -180,7 +183,7 @@ async function mutate(home, fn) {
 
 // ================= 命令 =================
 async function cmdList(home) {
-  const { sessions } = scan(home)
+  const { sessions } = await scan(home)
   const list = flags.all ? sessions : sessions.filter((s) => !s.archived)
   if (!list.length) return console.log('没有会话。')
   printRows(list)
@@ -191,7 +194,7 @@ async function cmdList(home) {
 async function cmdUpgrade(home) {
   const install = findInstall(home, flags.migrator)
   const target = targetVersion(install)
-  const { sessions } = scan(home)
+  const { sessions } = await scan(home)
   const todo = needsUpgrade(sessions, target)
   if (!todo.length) return console.log(`所有会话都已是 v${target} 或更新，无需升级。`)
   console.log(`${todo.length} 个会话还停在旧代际（目标 v${target}）：`)
@@ -202,10 +205,10 @@ async function cmdUpgrade(home) {
   }
   console.log(`\n迁移器：${install.migrator}（${install.kind}）\n迁移只会在旁边新增一份 v${target} 日志，旧文件原样保留，可回滚。`)
   if (!(await confirm('开始升级？'))) return
-  await mutate(home, () => {
-    const passes = runMigrator(home, install, { remaining: () => needsUpgrade(scan(home).sessions, target).length })
+  await mutate(home, async () => {
+    const passes = await runMigrator(home, install, { remaining: async () => needsUpgrade((await scan(home, { titles: false })).sessions, target).length })
     passes.forEach((p, i) => console.log(`第 ${i + 1} 轮：${p.summary ?? `退出码 ${p.status}${p.error ? `（${p.error}）` : ''}`}`))
-    const left = needsUpgrade(scan(home).sessions, target)
+    const left = needsUpgrade((await scan(home)).sessions, target)
     if (!left.length) return console.log('全部升级完成。')
     console.log(`\n仍有 ${left.length} 个没能升级（旧文件原样保留，不影响其它会话）：`)
     const fails = passes[passes.length - 1].failures
@@ -217,8 +220,10 @@ async function cmdUpgrade(home) {
 }
 
 async function cmdEmpty(home) {
-  const { sessions } = scan(home, { withText: true })
-  const empties = sessions.filter(isEmptySession)
+  const { sessions } = await scan(home)
+  // 一次判一个，遇到第一条真消息就停
+  const empties = []
+  for (const s of sessions) if (await isEmptySession(s)) empties.push(s)
   if (!empties.length) return console.log('没有空会话。')
   console.log(`找到 ${empties.length} 个空会话（新建后没发过消息）：`)
   printRows(empties)
@@ -232,7 +237,7 @@ async function cmdEmpty(home) {
 }
 
 async function cmdArchive(home, archived) {
-  const { sessions } = scan(home)
+  const { sessions } = await scan(home)
   const pool = sessions.filter((s) => s.archived !== archived)
   let pick
   if (pos.length) pick = resolveSel(pool, pos)
@@ -286,7 +291,7 @@ async function deleteSessions(home, all, pick, purge) {
 }
 
 async function cmdArchived(home) {
-  const { sessions } = scan(home)
+  const { sessions } = await scan(home)
   const list = sessions.filter((s) => s.archived)
   if (!list.length) return console.log('没有已归档的会话。')
   console.log(`已归档 ${list.length} 个会话：`)
@@ -305,7 +310,7 @@ async function cmdArchived(home) {
 }
 
 async function cmdTrash(home) {
-  const { sessions } = scan(home)
+  const { sessions } = await scan(home)
   let pick
   if (pos.length) pick = resolveSel(sessions, pos)
   else { printRows(sessions); pick = await pickMany(sessions, '\n移入回收站哪些') }
@@ -352,7 +357,7 @@ async function cmdUndo(home) {
   const a = YES ? '1' : await ask('恢复哪个？（回车=最新）')
   const b = backups[(Number(a) || 1) - 1]
   if (!b) return
-  const w = checkWritten(b.file, b.target)
+  const w = await checkWritten(b.file, b.target)
   if (w.changed || !w.known) {
     console.log(w.changed
       ? `\n⚠ dsm 改完之后这个会话又有新内容（当时 ${w.events} 条事件，现在 ${w.eventsNow} 条）。用备份覆盖会丢掉之后的对话。`
@@ -360,14 +365,14 @@ async function cmdUndo(home) {
     if (YES) return console.log('--yes 模式下不自动覆盖；请去掉 --yes 手动确认。')
     if (!(await confirm('仍然覆盖？当前日志会先另存一份备份'))) return
   } else if (!(await confirm(`用备份覆盖 ${b.target}？`))) return
-  return mutate(home, () => {
-    const { saved } = restoreLog(home, b)
+  return mutate(home, async () => {
+    const { saved } = await restoreLog(home, b)
     console.log(`已恢复。恢复前的日志另存在 ${saved}，可再次 dsm undo 找回。`)
   })
 }
 
 async function cmdTail(home) {
-  const { sessions } = scan(home)
+  const { sessions } = await scan(home)
   // 侧边对话也是用户自己的对话，可以修；子代理会话不列
   const v4 = sessions.filter(tailCandidate)
   let s
@@ -377,7 +382,7 @@ async function cmdTail(home) {
     s = (await pickMany(v4, '\n修哪个（只选一个）'))[0]
   }
   if (!s) return
-  const d = diagnose(readLog(s.latest.path))
+  const d = await diagnoseLog(s.latest.path) // 流式；evs 是瘦身摘要
   const shown = d.turns.slice(-12)
   console.log(`\n「${cut(s.title ?? s.id, 50)}」最后 ${shown.length} 轮：`)
   for (const t of shown) {
@@ -393,7 +398,7 @@ async function cmdTail(home) {
   }
   const doTrim = keep && keep < last
   const evs = d.evs
-  const keptCtx = doTrim ? diagnose(evs.slice(0, d.turns.find((t) => t.turn === keep).end + 1).map((e) => JSON.stringify(e)).join('\n')).contextTokens : d.contextTokens
+  const keptCtx = doTrim ? diagnoseEvents(evs.slice(0, d.turns.find((t) => t.turn === keep).end + 1)).contextTokens : d.contextTokens
   const doCompact = !flags['no-compact'] && keptCtx > COMPACT_AT
   if (!doTrim && !doCompact) return console.log('不用修：没有要截的烂尾，上下文也不大。')
   const plan = []
@@ -406,11 +411,11 @@ async function cmdTail(home) {
   if (orphans.length) plan.push(`把截掉的轮次里开出的 ${orphanText}移入回收站`)
   console.log(`\n计划：\n  - ${plan.join('\n  - ')}`)
   if (!(await confirm('执行？（自动备份，可用「撤销上次日志修改」恢复）'))) return
-  await mutate(home, () => {
+  await mutate(home, async () => {
     const stamp = timestamp()
-    if (doTrim) { const r = trimTail(home, s, keep, { stamp }); console.log(`  ✓ 截掉 ${r.dropped} 条事件`) }
+    if (doTrim) { const r = await trimTail(home, s, keep, { stamp }); console.log(`  ✓ 截掉 ${r.dropped} 条事件`) }
     if (doCompact) {
-      const r = compactOffline(home, s, { stamp: `${stamp}-c` })
+      const r = await compactOffline(home, s, { stamp: `${stamp}-c` })
       console.log(`  ✓ 压缩：较早的 ${r.compactedTurns} 轮 → 检查点，保留最近 ${r.keptTurns} 轮原文；上下文约 ${(r.beforeTokens / 10000).toFixed(1)} 万 → ${(r.afterTokens / 10000).toFixed(1)} 万 token`)
     }
     if (orphans.length) { trashSessions(home, orphans, { stamp, reason: 'tail' }); console.log(`  ✓ ${orphanText}已移入回收站`) }
@@ -419,13 +424,14 @@ async function cmdTail(home) {
 }
 
 async function cmdLoops(home) {
-  const { sessions } = scan(home, { withText: true })
+  const { sessions } = await scan(home)
   const withLoops = []
+  // 一次一个会话、一次一行地查，不把整份日志留在内存里
   for (const s of sessions) {
-    if (s.broken || !s.text) continue
-    const n = findLoops(s.text).count
+    if (s.broken || !s.latest) continue
+    let n = 0
+    try { n = await countLoops(s.latest.path) } catch { continue }
     if (n) withLoops.push({ ...s, loops: n })
-    delete s.text
   }
   if (!withLoops.length) return console.log('没有检测到循环。')
   printRows(withLoops, (s) => [`循环${s.loops}`])
@@ -436,24 +442,24 @@ async function cmdLoops(home) {
   const old = pick.filter((s) => s.latest.version !== 4)
   if (old.length) throw new Error(`有 ${old.length} 个会话不是 v4，请先运行「升级旧会话」。`)
   if (!(await confirm(`截掉这 ${pick.length} 个会话里的循环？（自动备份，可 dsm loops --undo）`))) return
-  await mutate(home, () => {
+  await mutate(home, async () => {
     const stamp = timestamp()
     for (const s of pick) {
-      const r = cleanLoops(home, s, { stamp })
+      const r = await cleanLoops(home, s, { stamp })
       console.log(`  ✓ ${cut(s.title ?? s.id, 40)}：截掉 ${r.blocks} 段，约 ${r.removed} 字`)
     }
   })
 }
 
 async function cmdRepair(home) {
-  const bad = scan(home).sessions.filter((s) => s.badFrame)
+  const bad = (await scan(home)).sessions.filter((s) => s.badFrame)
   if (!bad.length) return console.log('没有需要修复的会话。')
   console.log(`${bad.length} 个会话的压缩帧布局不合 DSH 要求，DSH 会把它们当损坏、不在列表里显示：`)
   printRows(bad)
   if (!(await confirm('按 DSH 的格式重写（内容不变，自动备份）？'))) return
-  await mutate(home, () => {
+  await mutate(home, async () => {
     const stamp = timestamp()
-    for (const s of bad) { repairFrames(home, s, { stamp }); console.log(`  ✓ ${cut(s.title ?? s.id, 50)}`) }
+    for (const s of bad) { await repairFrames(home, s, { stamp }); console.log(`  ✓ ${cut(s.title ?? s.id, 50)}`) }
   })
 }
 
@@ -496,6 +502,11 @@ const COMMANDS = {
 }
 async function main() {
   try {
+    if (flags.version || pos[0] === 'version') {
+      // 堆上限也打出来：NODE_OPTIONS=--max-old-space-size=N 是否生效，一看便知
+      console.log(`dsm ${VERSION}（Node ${process.versions.node}${IS_SEA ? '，单文件 exe' : ''}，JS 堆上限 ${Math.round(getHeapStatistics().heap_size_limit / 1048576)} MB）`)
+      return done()
+    }
     if (flags.help || pos[0] === 'help') {
       console.log(HELP)
       return done()

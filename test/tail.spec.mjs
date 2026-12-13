@@ -42,34 +42,34 @@ function setup(evs) {
   writeFileSync(join(pc, 'session-t.json'), '{}')
   return home
 }
-const get = (home) => scan(home).sessions[0]
+const get = async (home) => (await scan(home)).sessions[0]
 
-test('diagnose: 建议截到最后一轮有回复的轮次', () => {
+test('diagnose: 建议截到最后一轮有回复的轮次', async () => {
   const d = diagnose(build(5).map((e) => JSON.stringify(e)).join('\n'))
   assert.equal(d.turns.length, 7)
   assert.equal(d.suggestKeep, 5)
   assert.equal(d.turns[6].outcome, '出错')
 })
 
-test('trimTail: 截掉烂尾，seq 连续，投影缓存挪进备份', () => {
+test('trimTail: 截掉烂尾，seq 连续，投影缓存挪进备份', async () => {
   const home = setup(build(5))
-  const r = trimTail(home, get(home), 5)
+  const r = await trimTail(home, await get(home), 5)
   assert.ok(r.dropped > 0)
-  const evs = parseLines(readLog(get(home).latest.path))
+  const evs = parseLines(readLog((await get(home)).latest.path))
   assert.ok(seqOk(evs))
   assert.equal(evs.at(-1).type, 'turn/end')
   assert.equal(evs.at(-1).data.turn, 5)
   assert.ok(!existsSync(join(home, 'storages', 'session_projcache', 'sessions', 'session-t.json')))
-  assert.throws(() => trimTail(home, get(home), 9))
+  await assert.rejects(async () => trimTail(home, await get(home), 9))
 })
 
-test('compactOffline: 写入 DSH 原生压缩事件，surface 只剩系统头 + 检查点 + 保留轮', () => {
+test('compactOffline: 写入 DSH 原生压缩事件，surface 只剩系统头 + 检查点 + 保留轮', async () => {
   const home = setup(build(8))
-  trimTail(home, get(home), 8)
-  const r = compactOffline(home, get(home), { keepTurns: 2 })
+  await trimTail(home, await get(home), 8)
+  const r = await compactOffline(home, await get(home), { keepTurns: 2 })
   assert.equal(r.compactedTurns, 6)
   assert.ok(r.afterTokens < r.beforeTokens)
-  const evs = parseLines(readLog(get(home).latest.path))
+  const evs = parseLines(readLog((await get(home)).latest.path))
   assert.ok(seqOk(evs))
   const types = evs.slice(-4).map((e) => e.type)
   assert.deepEqual(types, ['compaction/start', 'compaction/summary', 'user/message', 'compaction/end'])
@@ -87,8 +87,8 @@ test('compactOffline: 写入 DSH 原生压缩事件，surface 只剩系统头 + 
   assert.deepEqual(userTexts, ['需求 7', '需求 8'])
 })
 
-test('compactOffline: 末轮未收尾时拒绝', () => {
+test('compactOffline: 末轮未收尾时拒绝', async () => {
   const evs = build(3).slice(0, -1) // 去掉最后的 turn/end
   const home = setup(evs)
-  assert.throws(() => compactOffline(home, get(home)), /没有结束|截掉烂尾/)
+  await assert.rejects(async () => compactOffline(home, await get(home)), /没有结束|截掉烂尾/)
 })

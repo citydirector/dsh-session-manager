@@ -46,7 +46,7 @@ const dsm = (...args) => {
   return r.stdout
 }
 const archivedIds = () => readWorkspace(home).global.archivedSessionIds
-const get = (id) => scan(home).sessions.find((s) => s.id === id)
+const get = async (id) => (await scan(home)).sessions.find((s) => s.id === id)
 
 beforeEach(() => {
   home = mkdtempSync(join(tmpdir(), 'dsm-side-')); cfg = mkdtempSync(join(tmpdir(), 'dsm-cfg-'))
@@ -60,38 +60,38 @@ beforeEach(() => {
   ledger()
 })
 
-test('归档父会话：账里只写父会话（与 DSH 一致），子代理会话和侧边对话随父归档并分开计数', () => {
+test('归档父会话：账里只写父会话（与 DSH 一致），子代理会话和侧边对话随父归档并分开计数', async () => {
   const out = dsm('archive', 'session-p')
   assert.match(out, /连同 2 个子代理会话、1 个侧边对话/)
   assert.deepEqual(archivedIds(), ['session-p'])
   assert.deepEqual(readWorkspace(home).global.pinnedSessionIds, []) // 归档顺带取消置顶
-  for (const id of ['session-side', 'session-sub', 'session-subside']) assert.equal(get(id).archivedBy, 'session-p', id)
-  assert.equal(get('session-fork').archived, false) // 普通 fork 是独立会话
+  for (const id of ['session-side', 'session-sub', 'session-subside']) assert.equal((await get(id)).archivedBy, 'session-p', id)
+  assert.equal((await get('session-fork')).archived, false) // 普通 fork 是独立会话
   const list = dsm('list')
   assert.doesNotMatch(list, /\[[^\]]*侧/)
   assert.match(dsm('list', '--all'), /随父归档,侧/)
 })
 
-test('取消归档父会话：子会话一起回来，单独归档过的子会话也一并摘掉', () => {
+test('取消归档父会话：子会话一起回来，单独归档过的子会话也一并摘掉', async () => {
   ledger(['session-p', 'session-side'])
   const out = dsm('unarchive', 'session-p')
   assert.match(out, /已取消归档 1 个（连同 2 个子代理会话、1 个侧边对话）/)
   assert.deepEqual(archivedIds(), [])
-  assert.equal(get('session-subside').archived, false)
+  assert.equal((await get('session-subside')).archived, false)
 })
 
-test('只归档侧边对话：不带上父会话；随父归档的子会话不能单独取消', () => {
+test('只归档侧边对话：不带上父会话；随父归档的子会话不能单独取消', async () => {
   const out = dsm('archive', 'session-side')
   assert.match(out, /连同 1 个子代理会话/)
   assert.deepEqual(archivedIds(), ['session-side'])
-  assert.equal(get('session-p').archived, false)
-  assert.equal(get('session-subside').archivedBy, 'session-side')
+  assert.equal((await get('session-p')).archived, false)
+  assert.equal((await get('session-subside')).archivedBy, 'session-side')
   const out2 = dsm('unarchive', 'session-subside')
   assert.match(out2, /随父会话.*归档的，要取消请对父会话操作/)
   assert.deepEqual(archivedIds(), ['session-side'])
 })
 
-test('dsm tail 可以修侧边对话；截掉的轮次里开出的子会话按种类分开计数并进回收站', () => {
+test('dsm tail 可以修侧边对话；截掉的轮次里开出的子会话按种类分开计数并进回收站', async () => {
   const evs = addSession('session-side', { origin: 'side', parentSession: 'session-p', createdAt: 2 }, 2, 2)
   const cutTime = evs.filter((e) => e.type === 'turn/end')[1].time
   addSession('session-late-sub', { origin: 'subagent', parentSession: 'session-side', createdAt: cutTime + 1, delegationDepth: 1 })
@@ -100,11 +100,11 @@ test('dsm tail 可以修侧边对话；截掉的轮次里开出的子会话按�
   assert.match(out, /把截掉的轮次里开出的 1 个子代理会话、1 个侧边对话移入回收站/)
   assert.match(out, /✓ 1 个子代理会话、1 个侧边对话已移入回收站/)
   assert.deepEqual(listTrash(home).map((t) => t.id).sort(), ['session-late-side', 'session-late-sub'])
-  assert.ok(get('session-subside'), '截断点之前开出的子会话保留') // createdAt 4 < cutTime
-  assert.ok(get('session-p'), '父会话不受影响')
+  assert.ok((await get('session-subside')), '截断点之前开出的子会话保留') // createdAt 4 < cutTime
+  assert.ok((await get('session-p')), '父会话不受影响')
 })
 
-test('dsm tail 不接受子代理会话', () => {
+test('dsm tail 不接受子代理会话', async () => {
   const r = spawnSync(process.execPath, [BIN, '--home', home, '--force', '--yes', 'tail', 'session-sub'], { encoding: 'utf8', env: { ...process.env, XDG_CONFIG_HOME: cfg, APPDATA: cfg }, stdio: ['ignore', 'pipe', 'pipe'] })
   assert.notEqual(r.status, 0)
   assert.match(r.stderr, /找不到会话/)

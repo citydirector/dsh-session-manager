@@ -69,10 +69,11 @@ beforeEach(() => {
   }))
 })
 
-const byId = (id) => scan(home).sessions.find((s) => s.id === id)
+const byId = async (id) => (await scan(home)).sessions.find((s) => s.id === id)
+const emptyIds = async () => { const out = []; for (const s of (await scan(home)).sessions) if (await isEmptySession(s)) out.push(s.id); return out }
 
-test('多帧日志：逐帧解码完整，不只读第一帧', () => {
-  const s = byId('session-chat')
+test('多帧日志：逐帧解码完整，不只读第一帧', async () => {
+  const s = await byId('session-chat')
   const text = readLog(s.latest.path)
   assert.equal(text.trim().split('\n').length, 7)
   // 对照：Node 22 自带的 zstdDecompressSync 只解第一帧；Node 24+（DSH 0.2.2 的运行时）会解全部帧。
@@ -84,7 +85,7 @@ test('多帧日志：逐帧解码完整，不只读第一帧', () => {
   assert.equal(zlib.zstdDecompressSync(first).toString().trim().split('\n').length, 1)
 })
 
-test('写回保持 DSH 的帧布局：第一帧恰好一行头部', () => {
+test('写回保持 DSH 的帧布局：第一帧恰好一行头部', async () => {
   const text = `${JSON.stringify(header('x'))}\n{"type":"a"}\n{"type":"b"}\n`
   const buf = encodeLog(text, true)
   assert.equal(headerFrameOk(buf), true)
@@ -92,23 +93,22 @@ test('写回保持 DSH 的帧布局：第一帧恰好一行头部', () => {
   assert.equal(headerFrameOk(zlib.zstdCompressSync(Buffer.from(text), opts)), false)
 })
 
-test('扫描：标题、归档、置顶、旧代际', () => {
-  const { sessions } = scan(home)
+test('扫描：标题、归档、置顶、旧代际', async () => {
+  const { sessions } = await scan(home)
   assert.equal(sessions.length, 4)
-  assert.equal(byId('session-chat').title, 'chat')
-  assert.equal(byId('session-chat').pinned, true)
-  assert.equal(byId('session-old').archived, true)
+  assert.equal((await byId('session-chat')).title, 'chat')
+  assert.equal((await byId('session-chat')).pinned, true)
+  assert.equal((await byId('session-old')).archived, true)
   assert.deepEqual(needsUpgrade(sessions, 4).map((s) => s.id), ['session-old'])
 })
 
-test('空会话：只有种子事件才算空；未知事件按有内容处理', () => {
-  const { sessions } = scan(home, { withText: true })
-  assert.deepEqual(sessions.filter(isEmptySession).map((s) => s.id), ['session-empty'])
+test('空会话：只有种子事件才算空；未知事件按有内容处理', async () => {
+  assert.deepEqual(await emptyIds(), ['session-empty'])
   addSession('session-odd', [header('session-odd'), { type: 'something/new', seq: 0, time: 1, data: {} }])
-  assert.equal(isEmptySession(scan(home, { withText: true }).sessions.find((s) => s.id === 'session-odd')), false)
+  assert.equal(await isEmptySession(await byId('session-odd')), false)
 })
 
-test('DSH 0.2.2 实测形态：web 新建未发言判空；session.lock 随目录进出回收站', () => {
+test('DSH 0.2.2 实测形态：web 新建未发言判空；session.lock 随目录进出回收站', async () => {
   // 取自 DSH 0.2.2-rc.4 session/create 后未发言的真实日志（list 里 blank: true）
   const dir = addSession('session-blank22', [
     { type: 'session', version: 4, id: 'session-blank22', createdAt: 1, cwd: CWD, isSeeded: false, delegationDepth: 0, agentPreset: 'standard' },
@@ -117,8 +117,8 @@ test('DSH 0.2.2 实测形态：web 新建未发言判空；session.lock 随目�
     { type: 'approval/policy', seq: 2, time: 1, data: { policy: 'ask' } },
   ])
   writeFileSync(join(dir, 'session.lock'), '') // 0.2.2 的 flock 租约文件，DSH 退出后仍留着
-  const s = scan(home, { withText: true }).sessions.find((x) => x.id === 'session-blank22')
-  assert.equal(isEmptySession(s), true)
+  const s = await byId('session-blank22')
+  assert.equal(await isEmptySession(s), true)
   trashSessions(home, [s])
   const [item] = listTrash(home).filter((t) => t.id === 'session-blank22')
   assert.equal(existsSync(join(item.entry, 'session', 'session.lock')), true)
@@ -126,8 +126,8 @@ test('DSH 0.2.2 实测形态：web 新建未发言判空；session.lock 随目�
   assert.equal(existsSync(join(dir, 'session.lock')), true)
 })
 
-test('回收站：搬走目录与投影缓存、摘账目；恢复回原槽位与标记', () => {
-  const pick = scan(home).sessions.filter((s) => s.id === 'session-chat' || s.id === 'session-old')
+test('回收站：搬走目录与投影缓存、摘账目；恢复回原槽位与标记', async () => {
+  const pick = (await scan(home)).sessions.filter((s) => s.id === 'session-chat' || s.id === 'session-old')
   trashSessions(home, pick)
   let ws = readWorkspace(home)
   assert.deepEqual(ws.tables.workspaces.w1.sessionIds, ['session-empty'])
@@ -142,25 +142,25 @@ test('回收站：搬走目录与投影缓存、摘账目；恢复回原槽位�
   assert.deepEqual(ws.tables.workspaces.w1.sessionIds, ['session-old', 'session-chat', 'session-empty'])
   assert.deepEqual(ws.global.archivedSessionIds, ['session-old'])
   assert.deepEqual(ws.global.pinnedSessionIds, ['session-chat'])
-  assert.equal(byId('session-chat').title, 'chat')
+  assert.equal((await byId('session-chat')).title, 'chat')
   assert.equal(listTrash(home).length, 0)
 })
 
-test('恢复冲突时拒绝，绝不合并两份历史', () => {
-  const s = byId('session-chat')
+test('恢复冲突时拒绝，绝不合并两份历史', async () => {
+  const s = await byId('session-chat')
   trashSessions(home, [s])
   addSession('session-chat', [header('session-chat')])
   assert.throws(() => restoreFromTrash(home, listTrash(home)), /恢复冲突/)
 })
 
-test('彻底删除只清回收站条目', () => {
-  trashSessions(home, [byId('session-empty')])
+test('彻底删除只清回收站条目', async () => {
+  trashSessions(home, [await byId('session-empty')])
   assert.equal(purgeTrash(home, listTrash(home)), 1)
   assert.equal(listTrash(home).length, 0)
   assert.equal(readdirSync(join(home, '.dsm', 'trash')).length, 0)
 })
 
-test('归档 / 取消归档沿用 DSH 语义：归档时顺带取消置顶', () => {
+test('归档 / 取消归档沿用 DSH 语义：归档时顺带取消置顶', async () => {
   setArchived(home, ['session-chat'], true)
   let ws = readWorkspace(home)
   assert.deepEqual(ws.global.archivedSessionIds, ['session-old', 'session-chat'])
@@ -171,11 +171,11 @@ test('归档 / 取消归档沿用 DSH 语义：归档时顺带取消置顶', () 
   assert.ok(existsSync(join(home, '.dsm', 'backups')))
 })
 
-test('循环清洗：截断正文、去 replayState、事件数不变、帧布局合法、有备份', () => {
-  const s = byId('session-loop')
+test('循环清洗：截断正文、去 replayState、事件数不变、帧布局合法、有备份', async () => {
+  const s = await byId('session-loop')
   const before = readLog(s.latest.path)
   assert.equal(findLoops(before).count, 1)
-  const r = cleanLoops(home, s)
+  const r = await cleanLoops(home, s)
   assert.equal(r.blocks, 1)
   const after = readLog(s.latest.path)
   assert.equal(findLoops(after).count, 0)
@@ -187,40 +187,40 @@ test('循环清洗：截断正文、去 replayState、事件数不变、帧布�
   assert.ok(existsSync(r.backup))
 })
 
-test('旧版本会话不清洗，要求先升级', () => {
-  assert.throws(() => cleanLoops(home, byId('session-old')), /只支持 v4/)
+test('旧版本会话不清洗，要求先升级', async () => {
+  await assert.rejects(async () => cleanLoops(home, await byId('session-old')), /只支持 v4/)
 })
 
-test('修复被 DSH 隐藏的会话：单帧重写为头部独立成帧', () => {
-  const s = byId('session-chat')
+test('修复被 DSH 隐藏的会话：单帧重写为头部独立成帧', async () => {
+  const s = await byId('session-chat')
   const text = readLog(s.latest.path)
   writeFileSync(s.latest.path, zlib.zstdCompressSync(Buffer.from(text), opts))
-  const bad = byId('session-chat')
+  const bad = await byId('session-chat')
   assert.equal(bad.badFrame, true)
-  repairFrames(home, bad)
-  assert.equal(byId('session-chat').badFrame, false)
+  await repairFrames(home, bad)
+  assert.equal((await byId('session-chat')).badFrame, false)
   assert.equal(readLog(s.latest.path), text)
 })
 
-test('undo 安全：DSH 之后追加了事件时能识别，恢复前另存当前日志', () => {
-  const s = byId('session-loop')
-  const r = cleanLoops(home, s, { stamp: '20990101-000000' })
+test('undo 安全：DSH 之后追加了事件时能识别，恢复前另存当前日志', async () => {
+  const s = await byId('session-loop')
+  const r = await cleanLoops(home, s, { stamp: '20990101-000000' })
   const b = listLogBackups(home).find((x) => x.file === r.backup)
   assert.ok(b)
-  assert.deepEqual({ known: true, changed: false }, (({ known, changed }) => ({ known, changed }))(checkWritten(b.file, b.target)))
+  assert.deepEqual({ known: true, changed: false }, (({ known, changed }) => ({ known, changed }))(await checkWritten(b.file, b.target)))
   // 模拟 DSH 在清洗后又追加了一轮
   const cleaned = readLog(s.latest.path)
   const lastSeq = Math.max(...cleaned.trim().split('\n').map((l) => JSON.parse(l).seq ?? 0))
   const appended = `${cleaned.trimEnd()}\n${JSON.stringify({ type: 'turn/start', seq: lastSeq + 1, time: 9, data: { turn: 99 } })}\n`
   writeLog(s.latest.path, appended)
-  const w = checkWritten(b.file, b.target)
+  const w = await checkWritten(b.file, b.target)
   assert.equal(w.changed, true)
   assert.equal(w.eventsNow, w.events + 1)
-  const { saved } = restoreLog(home, b, { stamp: '20990101-000001' })
+  const { saved } = await restoreLog(home, b, { stamp: '20990101-000001' })
   assert.equal(readLog(saved), appended)
   assert.equal(findLoops(readLog(s.latest.path)).count, 1)
   // 撤销本身也能撤销：新备份出现在列表最前，且指纹与当前日志一致
   const again = listLogBackups(home)[0]
   assert.equal(again.file, saved)
-  assert.equal(checkWritten(again.file, again.target).changed, false)
+  assert.equal((await checkWritten(again.file, again.target)).changed, false)
 })

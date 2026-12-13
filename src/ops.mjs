@@ -7,8 +7,9 @@ import { existsSync, mkdirSync, renameSync, writeFileSync, readFileSync, rmSync,
 import { join, dirname, basename, relative } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import {
-  DSM_DIR, checkWritten, events, markWritten, parseLines, projcachePaths, readLog, readWorkspace, safeDir, timestamp, writeLog, writeWorkspace,
+  DSM_DIR, markWritten, projcachePaths, readWorkspace, safeDir, timestamp, writeWorkspace,
 } from './store.mjs'
+import { LONG, LogWriter, PREFIX_CHARS, contentDigest, countEvents, isEvent, logLines, readHead, rewriteLog } from './logio.mjs'
 import { detectInText } from './detector.js'
 import { childNode } from './runtime.mjs'
 
@@ -23,16 +24,30 @@ export const SEED_EVENT_TYPES = new Set([
   'session', 'permission/preset', 'sandbox/mode', 'approval/policy',
   'subagent/model-selection-policy', 'agent-preset/selected', 'session/end-seed', 'model/selection',
 ])
-/** 解码大小上限：真有对话的会话远比这大，超过就不解码直接判非空。 */
+/** 压缩后超过这个大小直接判非空：真有对话的会话远比这大。 */
 export const EMPTY_PROBE_LIMIT = 64 * 1024
+/** 种子事件都是几百字节的小行；超过这个长度的行一定不是种子，不拼出来直接判非空。 */
+const SEED_LINE_CAP = 64 * 1024
 
-export function isEmptySession(session) {
+/**
+ * 流式判空：逐行读，遇到第一条非种子事件（或超长行）立即停。
+ * 64KB 的压缩文件也可能解出几百 MB（高度重复的内容），所以不能整份解码。
+ */
+export async function isEmptySession(session) {
   if (session.broken || !session.latest) return false
   if (statSync(session.latest.path).size > EMPTY_PROBE_LIMIT) return false
-  let evs
-  try { evs = events(session) } catch { return false }
-  if (evs.length === 0 || evs[0]?.type !== 'session') return false
-  return evs.every((e) => SEED_EVENT_TYPES.has(e?.type))
+  let first = true
+  try {
+    for await (const line of logLines(session.latest.path, { cap: SEED_LINE_CAP })) {
+      if (line === LONG) return false
+      if (!line.trim()) continue
+      let e
+      try { e = JSON.parse(line) } catch { continue } // 截断的尾行忽略
+      if (first) { first = false; if (e?.type !== 'session') return false; continue }
+      if (!SEED_EVENT_TYPES.has(e?.type)) return false
+    }
+  } catch { return false }
+  return !first
 }
 
 // =====================================================================
@@ -174,38 +189,63 @@ export function setArchived(home, ids, archived, { stamp = timestamp() } = {}) {
 // 修复帧布局：第一帧不是「恰好一行头部」时 DSH 会把会话当损坏、从列表里静默隐藏
 // （常见于用单帧压缩重写过日志的第三方工具，包括 dsh-loop-rescue 早期的 clean-session）
 // =====================================================================
-export function repairFrames(home, session, { stamp = timestamp() } = {}) {
-  const text = readLog(session.latest.path)
+export async function repairFrames(home, session, { stamp = timestamp() } = {}) {
   const backup = join(home, DSM_DIR, 'backups', stamp, 'sessions', session.project, basename(session.dir), session.latest.file)
   mkdirSync(dirname(backup), { recursive: true })
   copyFileSync(session.latest.path, backup)
-  writeLog(session.latest.path, text)
-  if (readLog(session.latest.path) !== text) throw new Error('自检失败：重写后内容不一致。')
-  markWritten(backup, session.latest.path)
+  // 流式：从备份读、写回原位（先写临时文件再改名），内容逐字节不变
+  const before = await rewriteLog(backup, session.latest.path)
+  if (await contentDigest(session.latest.path) !== before) {
+    copyFileSync(backup, session.latest.path)
+    throw new Error('自检失败：重写后内容不一致，已还原。')
+  }
+  await markWritten(backup, session.latest.path)
   return { backup }
 }
 
 // =====================================================================
 // 循环清洗
 // =====================================================================
-/** 找出会话里命中的循环块：[{line, blocks:[{idx, cut, removed}]}]。 */
+/** 一行日志里命中的循环块：[{idx, cut, removed}]；不是 assistant/message 返回空数组。 */
+export function loopsInLine(line) {
+  if (!line.includes('"assistant/message"')) return []
+  let ev
+  try { ev = JSON.parse(line) } catch { return [] }
+  if (ev.type !== 'assistant/message') return []
+  const blocks = []
+  ;(ev.data?.message?.content ?? []).forEach((b, idx) => {
+    if (b.type !== 'text' && b.type !== 'reasoning') return
+    const d = detectInText(b.type, b.text ?? '')
+    if (d) blocks.push({ idx, cut: d.cut, removed: (b.text ?? '').length - d.cut })
+  })
+  return blocks
+}
+
+/** 找出会话里命中的循环块：[{line, blocks:[{idx, cut, removed}]}]。（整段文本版，测试用） */
 export function findLoops(text) {
   const lines = text.split('\n')
   const hits = []
   lines.forEach((line, li) => {
-    if (!line.includes('"assistant/message"')) return
-    let ev
-    try { ev = JSON.parse(line) } catch { return }
-    if (ev.type !== 'assistant/message') return
-    const blocks = []
-    ;(ev.data?.message?.content ?? []).forEach((b, idx) => {
-      if (b.type !== 'text' && b.type !== 'reasoning') return
-      const d = detectInText(b.type, b.text ?? '')
-      if (d) blocks.push({ idx, cut: d.cut, removed: (b.text ?? '').length - d.cut })
-    })
+    const blocks = loopsInLine(line)
     if (blocks.length) hits.push({ line: li, blocks })
   })
   return { lines, hits, count: hits.reduce((s, h) => s + h.blocks.length, 0) }
+}
+
+/**
+ * 行首判断是不是 assistant/message：DSH 的事件第一个键就是 type。行首能看到别的 type
+ * 就跳过整行（不拼出来，几 MB 的工具输出不进内存）；行首看不出来的一律保留（宁可多读）。
+ */
+export function maybeAssistant(prefix) {
+  if (!prefix.startsWith('{"type":"')) return true
+  return prefix.startsWith('{"type":"assistant/message"')
+}
+
+/** 流式统计一个会话的循环块数：一次只拿一行，而且只拼 assistant/message 行。 */
+export async function countLoops(path) {
+  let n = 0
+  for await (const line of logLines(path, { want: maybeAssistant })) n += loopsInLine(line).length
+  return n
 }
 
 /** 截断一条 assistant/message：正文、data.stream、replayState 三处一致。 */
@@ -251,24 +291,34 @@ export function trimEvent(ev, blocks) {
 
 /**
  * 清洗一个会话（只支持最新代际为 v4）。先把原文件备份进 .dsm/backups，
- * 再原子写回；写前自检事件数不变。返回 { removed, blocks, backup }。
+ * 再从备份流式读、逐行改、流式写回（原子改名）；写后自检事件数不变、循环已清。
+ * 返回 { removed, blocks, backup }。内存 ≈ 最长的一行。
  */
-export function cleanLoops(home, session, { stamp = timestamp() } = {}) {
+export async function cleanLoops(home, session, { stamp = timestamp() } = {}) {
   if (session.latest.version !== 4) throw new Error(`只支持 v4 会话（这个是 v${session.latest.version}），请先升级。`)
-  const text = readLog(session.latest.path)
-  const { lines, hits, count } = findLoops(text)
-  if (count === 0) return { removed: 0, blocks: 0 }
-  const removed = hits.reduce((s, h) => s + h.blocks.reduce((t, b) => t + b.removed, 0), 0)
+  if (await countLoops(session.latest.path) === 0) return { removed: 0, blocks: 0 }
   const backup = join(home, DSM_DIR, 'backups', stamp, 'sessions', session.project, basename(session.dir), session.latest.file)
   mkdirSync(dirname(backup), { recursive: true })
   copyFileSync(session.latest.path, backup)
-  const out = lines.slice()
-  for (const h of hits) out[h.line] = JSON.stringify(trimEvent(JSON.parse(out[h.line]), h.blocks))
-  const next = out.join('\n')
-  if (parseLines(next).length !== parseLines(text).length) throw new Error('自检失败：事件数变化，未写入。')
-  writeLog(session.latest.path, next)
-  if (findLoops(readLog(session.latest.path)).count !== 0) throw new Error('自检失败：写回后仍检测到循环。')
-  markWritten(backup, session.latest.path)
+  let removed = 0; let count = 0; let events = 0
+  const w = new LogWriter(session.latest.path)
+  try {
+    // 原样按字节复制；只有行首是 assistant/message（或看不出类型）的行才解码检查
+    for await (const buf of logLines(backup, { raw: true })) {
+      if (isEvent(buf)) events++
+      if (!maybeAssistant(buf.subarray(0, PREFIX_CHARS).toString('utf8'))) { w.line(buf); continue }
+      const line = buf.toString('utf8')
+      const blocks = loopsInLine(line)
+      if (!blocks.length) { w.line(buf); continue }
+      count += blocks.length; removed += blocks.reduce((t, b) => t + b.removed, 0)
+      w.line(JSON.stringify(trimEvent(JSON.parse(line), blocks)))
+    }
+    w.close()
+  } catch (e) { w.abort(); throw e }
+  const restore = (msg) => { copyFileSync(backup, session.latest.path); throw new Error(`${msg}，已还原。`) }
+  if (await countEvents(session.latest.path) !== events) restore('自检失败：事件数变化')
+  if (await countLoops(session.latest.path) !== 0) restore('自检失败：写回后仍检测到循环')
+  await markWritten(backup, session.latest.path, { events })
   return { removed, blocks: count, backup }
 }
 
@@ -292,16 +342,17 @@ export function listLogBackups(home) {
  * 用备份恢复日志。恢复前先把当前日志也备份一份（新时间戳），所以撤销本身也能撤销。
  * 返回 { saved }：当前日志的备份路径。是否允许覆盖由调用方先用 checkWritten 判断。
  */
-export function restoreLog(home, b, { stamp = timestamp() } = {}) {
+export async function restoreLog(home, b, { stamp = timestamp() } = {}) {
   const rel = relative(join(home, 'sessions'), b.target)
   const saved = join(home, DSM_DIR, 'backups', stamp, 'sessions', rel)
   if (saved === b.file) throw new Error('时间戳与所选备份相同，请稍后再试。')
   mkdirSync(dirname(saved), { recursive: true })
   if (existsSync(b.target)) copyFileSync(b.target, saved)
   copyFileSync(b.file, b.target)
-  const id = parseLines(readLog(b.target).split('\n')[0])[0]?.id
+  let id
+  try { id = (await readHead(b.target)).header?.id } catch { /* 读不出头部就不动缓存 */ }
   if (id) for (const p of projcachePaths(home, id)) rmSync(p, { force: true })
-  markWritten(saved, b.target)
+  await markWritten(saved, b.target)
   return { saved }
 }
 
@@ -346,9 +397,9 @@ export function needsUpgrade(sessions, target) {
  * 固定 --jobs 1：实测并发迁移时父子会话会互相触发「generation changed during verification」，
  * 串行一次就能收敛。仍有进展但没迁完时再跑一轮（最多 3 轮）。
  */
-export function runMigrator(home, install, { remaining } = {}) {
+export async function runMigrator(home, install, { remaining } = {}) {
   const passes = []
-  let before = remaining?.() ?? Infinity
+  let before = (await remaining?.()) ?? Infinity
   for (let i = 0; i < 3; i++) {
     const r = spawnSync(install.node, [install.migrator, '--sessions-dir', join(home, 'sessions'), '--jobs', '1'], {
       env: { ...process.env, ...install.env, DSH_HOME: home }, encoding: 'utf8', timeout: 30 * 60 * 1000, windowsHide: true, maxBuffer: 256 << 20,
@@ -359,7 +410,7 @@ export function runMigrator(home, install, { remaining } = {}) {
       summary: /Summary:[^\n]*/.exec(out)?.[0],
       failures: [...out.matchAll(/^ERROR "([^"]+)": ([^\n]*)/gm)].map((m) => ({ path: m[1], message: m[2] })),
     })
-    const after = remaining?.() ?? 0
+    const after = (await remaining?.()) ?? 0
     if (r.status === 0 || after === 0 || after >= before) break
     before = after
   }

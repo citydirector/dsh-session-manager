@@ -13,6 +13,9 @@ import { homedir } from 'node:os'
 import { createHash } from 'node:crypto'
 import * as zlib from 'node:zlib'
 import { inheritArchived } from './view.mjs'
+import { readHead, logLines, countEvents, fileDigest, LONG } from './logio.mjs'
+
+export { readHead, logLines, logEvents, decodedChunks, countEvents, contentDigest, fileDigest, LogWriter, rewriteLog, LONG } from './logio.mjs'
 
 /** 与 DSH-build 启动器同一口径：session[.N][.vM].jsonl[.zstd]，无 vM 视为 0。 */
 export const GENERATION = /^session(\.[0-9]+)?(?:\.v([0-9]+))?\.jsonl(\.zstd)?$/i
@@ -37,6 +40,7 @@ export function decode(buf) {
   }
   return buf.toString('utf8')
 }
+/** 整份解码进内存：只给测试和小文件用，命令里一律走 logio 的流式读取。 */
 export function readLog(path) { return decode(readFileSync(path)) }
 /**
  * 按 DSH 的物理格式压缩：第一帧必须「恰好一行头部」（DSH 读列表时只解第一帧并校验，
@@ -88,22 +92,21 @@ export function writeLog(path, text) {
 }
 /**
  * 在备份旁记下「dsm 写完后」日志的指纹（<备份>.after）。dsm undo 用它判断
- * 写完之后 DSH 有没有再追加事件，避免用旧备份把新对话盖掉。
+ * 写完之后 DSH 有没有再追加事件，避免用旧备份把新对话盖掉。流式计算，不整读。
  */
-export function markWritten(backup, target) {
-  const bytes = readFileSync(target)
-  const events = parseLines(readLog(target)).length
-  writeFileSync(`${backup}.after`, JSON.stringify({ sha256: createHash('sha256').update(bytes).digest('hex'), size: bytes.length, events }))
+export async function markWritten(backup, target, { events } = {}) {
+  const { sha256, size } = await fileDigest(target)
+  if (events === undefined) events = await countEvents(target) // 调用方刚自检过事件数时直接传进来，省一遍解码
+  writeFileSync(`${backup}.after`, JSON.stringify({ sha256, size, events }))
 }
 /** 比对当前日志与 markWritten 记下的指纹。返回 { known, changed, events, eventsNow }。 */
-export function checkWritten(backup, target) {
+export async function checkWritten(backup, target) {
   let mark
   try { mark = JSON.parse(readFileSync(`${backup}.after`, 'utf8')) } catch { /* 旧版本 dsm 留下的备份没有指纹 */ }
-  const bytes = readFileSync(target)
-  const eventsNow = parseLines(readLog(target)).length
+  const eventsNow = await countEvents(target)
   if (!mark) return { known: false, changed: undefined, events: undefined, eventsNow }
-  const sha = createHash('sha256').update(bytes).digest('hex')
-  return { known: true, changed: sha !== mark.sha256, events: mark.events, eventsNow }
+  const { sha256 } = await fileDigest(target)
+  return { known: true, changed: sha256 !== mark.sha256, events: mark.events, eventsNow }
 }
 export function parseLines(text) {
   const out = []
@@ -156,13 +159,6 @@ export function generations(dir) {
 }
 export function safeDir(d) { try { return readdirSync(d) } catch { return [] } }
 
-function readHeader(path) {
-  // 头部一定在第一帧/第一行；小文件整读，大文件也只是解压一次
-  const text = readLog(path)
-  const nl = text.indexOf('\n')
-  return { header: JSON.parse(nl < 0 ? text : text.slice(0, nl)), text }
-}
-
 function projcacheTitle(home, id) {
   for (const p of projcachePaths(home, id)) {
     try { return JSON.parse(readFileSync(p, 'utf8'))?.record?.rows?.title?.val } catch { /* 缺失或损坏都无所谓 */ }
@@ -172,10 +168,12 @@ function projcacheTitle(home, id) {
 
 /**
  * 扫描数据目录下全部会话。每条：
- *   { id, dir, project, gens, latest, header, title, mtime, bytes, archived, pinned, workspace, text? }
- * `withText` 为真时保留解码文本（空会话 / 循环判定要用）。
+ *   { id, dir, project, gens, latest, header, badFrame, title, mtime, bytes, archived, pinned, workspace }
+ * 只读每个会话的头部（第一行 / 第一帧），一次一个，内存与会话大小无关。
+ * 标题优先取投影缓存；缓存里没有时（`titles` 为真，默认）才流式扫一遍日志找最后一个
+ * session/title 事件，扫的时候超长行直接跳过。
  */
-export function scan(home, { withText = false } = {}) {
+export async function scan(home, { titles = true } = {}) {
   const ws = readWorkspace(home)
   const archived = new Set(ws?.global?.archivedSessionIds ?? [])
   const pinned = new Set(ws?.global?.pinnedSessionIds ?? [])
@@ -195,18 +193,17 @@ export function scan(home, { withText = false } = {}) {
       if (gens.length === 0) { sessions.push({ id: name, dir, project, gens, broken: '没有日志文件' }); continue }
       const latest = gens[gens.length - 1]
       const st = statSync(latest.path)
-      let header, text, broken
-      try { ({ header, text } = readHeader(latest.path)) } catch (e) { broken = `读不出来：${e.message}` }
-      let badFrame = false
-      if (!broken && latest.compressed) { try { badFrame = !headerFrameOk(readFileSync(latest.path)) } catch { badFrame = true } }
+      let header; let broken; let badFrame = false
+      try { ({ header, badFrame } = await readHead(latest.path)) } catch (e) { broken = `读不出来：${e.message}`; badFrame = false }
       const id = header?.id ?? name
+      let title = projcacheTitle(home, id)
+      if (title === undefined && titles && !broken) { try { title = await titleFromLog(latest.path) } catch { /* 标题不要紧 */ } }
       sessions.push({
         id, dir, project, gens, latest, header, broken, badFrame,
         bytes: gens.reduce((s, g) => s + statSync(g.path).size, 0),
         mtime: st.mtimeMs,
-        title: projcacheTitle(home, id) ?? (text ? lastTitle(text) : undefined),
+        title,
         archived: archived.has(id), pinned: pinned.has(id), workspace: owner.get(id),
-        ...(withText ? { text } : {}),
       })
     }
   }
@@ -215,16 +212,21 @@ export function scan(home, { withText = false } = {}) {
   return { ws, sessions: sessions.sort((a, b) => b.mtime - a.mtime) }
 }
 function isDir(p) { try { return statSync(p).isDirectory() } catch { return false } }
+/** session/title 事件很短；超过这个长度的行不可能是它，直接跳过不拼。 */
+const TITLE_LINE_CAP = 64 * 1024
+async function titleFromLog(path) {
+  let t
+  for await (const line of logLines(path, { cap: TITLE_LINE_CAP })) {
+    if (line === LONG || !line.includes('"session/title"')) continue
+    const v = lastTitle(line)
+    if (v !== undefined) t = v
+  }
+  return t
+}
 function lastTitle(text) {
   let t
   for (const m of text.matchAll(/"type":"session\/title"[^\n]*?"title":("(?:[^"\\]|\\.)*")/g)) {
     try { t = JSON.parse(m[1]) } catch { /* 忽略 */ }
   }
   return t
-}
-
-/** 解码一个会话最新代际的事件列表。 */
-export function events(session) {
-  if (session.text !== undefined) return parseLines(session.text)
-  return parseLines(readLog(session.latest.path))
 }

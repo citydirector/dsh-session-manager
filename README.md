@@ -61,7 +61,7 @@ dsm undo                       :: undo the last log change (loop cleanup / tail 
 dsm repair                     :: repair sessions DSH hides
 ```
 
-Common options: `--home <data directory>`, `--dry-run` (show, change nothing), `--yes` (no per-item confirmation), `--force` (skip the "is DSH running" check; not recommended).
+Common options: `--home <data directory>`, `--dry-run` (show, change nothing), `--yes` (no per-item confirmation), `--force` (skip the "is DSH running" check; not recommended). `dsm --version` prints the version and the JS heap limit.
 
 ## Finding the data directory
 
@@ -110,12 +110,13 @@ Both steps back up the original log and projection cache first, and `dsm undo` r
 
 1. **`session.v4.jsonl.zstd` is a multi-frame file:** the header is one frame, and every append adds another. Node's `zlib.zstdDecompressSync` **decodes only the first frame**, so reading with it gets you just the header line. This tool decodes frame by frame.
 2. **The first frame must be exactly one header line:** when listing sessions DSH decodes and checks only the first frame, and if it fails the session is treated as corrupt: **not shown, no error**. Writing a whole log back as a single frame (as many third-party tools do) makes the session "disappear"; `dsm repair` brings it back.
-3. **Archive follows the parent, the way DSH does it:** when DSH archives a session it writes only that session's id to `archivedSessionIds`. Its sub-agent sessions are blocked through the archive gate, which walks the `subagent` lineage in the log headers, and side chats only open from the parent's sidebar, which an archived parent no longer offers. dsm does the same: it writes only the session you picked, shows its sub-agent sessions and side chats as archived along with it (`随父归档`), and on unarchive also clears any of those children that had been archived on their own, so a parent archived in dsm unarchives cleanly in DSH, and the other way round. Historical ordinary forks that only carry `parentSession` (no `origin`) are independent conversations in DSH and are not taken along by archive, trash or tail.
+3. **Memory stays bounded however big a session is (since 0.4.4):** logs are always read and written as streams. Frame boundaries come from frame and block headers only, and even a single huge frame is decoded as it is consumed. Metadata-only operations (list, archive, trash, empty-session check and so on) read just the header, and the empty check stops at the first real message. Loop cleaning, tail repair and hidden-session repair handle one session at a time and copy the lines they don't touch byte for byte. A single session costs roughly "events × 200 bytes + the longest line", independent of the log's total size. `dsm --version` shows the JS heap limit; the single-file exe honors `NODE_OPTIONS=--max-old-space-size=<MB>`.
+4. **Archive follows the parent, the way DSH does it:** when DSH archives a session it writes only that session's id to `archivedSessionIds`. Its sub-agent sessions are blocked through the archive gate, which walks the `subagent` lineage in the log headers, and side chats only open from the parent's sidebar, which an archived parent no longer offers. dsm does the same: it writes only the session you picked, shows its sub-agent sessions and side chats as archived along with it (`随父归档`), and on unarchive also clears any of those children that had been archived on their own, so a parent archived in dsm unarchives cleanly in DSH, and the other way round. Historical ordinary forks that only carry `parentSession` (no `origin`) are independent conversations in DSH and are not taken along by archive, trash or tail.
 
 ## Development
 
 ```bash
-npm test                                  # unit tests
+npm test                                  # unit tests (incl. test/memory.spec.mjs: sessions of several hundred MB under a 256 MB heap)
 node scripts/build-exe.mjs                # build dist/dsm.exe (Node SEA; builds the Windows exe on Linux or Windows)
 node scripts/smoke-exe.mjs dist/dsm.exe   # smoke test of the built exe, including "refuse while DSH runs"
 ```

@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve, dirname } from 'node:path'
 import * as zlib from 'node:zlib'
 import assert from 'node:assert/strict'
+import { buildBigHome } from '../test/fixtures/bigdata.mjs'
 
 const exe = resolve(process.argv[2] ?? 'dist/dsm.exe')
 const root = mkdtempSync(join(tmpdir(), 'dsm-smoke-'))
@@ -76,5 +77,21 @@ if (process.platform === 'win32') {
   console.log(`$ dsm list（不带 --home）  (退出码 ${r.status})\n${out}`)
   assert.ok(out.includes(viaScan), '扫盘应找到任意名字的安装')
   assert.ok(out.includes(viaLnk), '快捷方式应找到 AppData 里的安装')
+}
+// 内存：exe 认 NODE_OPTIONS 的堆上限；在 256MB 堆下处理解码后几百 MB 的会话
+{
+  const v = spawnSync(exe, ['--version'], { encoding: 'utf8', timeout: 60000, env: { ...process.env, NODE_OPTIONS: '--max-old-space-size=300' } })
+  console.log(`$ NODE_OPTIONS=--max-old-space-size=300 dsm --version\n${v.stdout}${v.stderr}`)
+  const lim = Number(/堆上限 (\d+) MB/.exec(v.stdout)?.[1])
+  assert.ok(lim >= 300 && lim < 500, `NODE_OPTIONS 没生效：堆上限 ${lim} MB`)
+  const big = join(root, 'big'); mkdirSync(big)
+  await buildBigHome(big, 200)
+  for (const args of [['list', '--all'], ['empty'], ['repair'], ['loops'], ['tail', 'session-huge']]) {
+    const r = spawnSync(exe, ['--home', big, '--force', '--yes', ...args], { encoding: 'utf8', timeout: 600000, maxBuffer: 64 << 20, env: { ...process.env, NODE_OPTIONS: '--max-old-space-size=256', APPDATA: join(root, 'appdata') } })
+    const out = `${r.stdout}${r.stderr}`
+    console.log(`$ dsm ${args.join(' ')}（256MB 堆，大会话）  (退出码 ${r.status})\n${out.slice(-600)}`)
+    assert.doesNotMatch(out, /heap out of memory|Allocation failed|Invalid string length/)
+    assert.equal(r.status, 0)
+  }
 }
 console.log('冒烟测试通过')
