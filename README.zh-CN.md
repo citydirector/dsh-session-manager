@@ -1,10 +1,10 @@
-# dsh-session-manager
+# dsh-sessionctl
 
 [English](README.md) · **简体中文**
 
-[![Release](https://img.shields.io/github/v/tag/citydirector/dsh-session-manager?sort=semver&label=release)](https://github.com/citydirector/dsh-session-manager/releases) [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE) [![DSH tool](https://img.shields.io/badge/DSH%20tool-%E2%89%A50.1.2-blue)](https://github.com/topics/dsh-plugin)
+[![Release](https://img.shields.io/github/v/tag/citydirector/dsh-sessionctl?sort=semver&label=release)](https://github.com/citydirector/dsh-sessionctl/releases) [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE) [![DSH tool](https://img.shields.io/badge/DSH%20tool-%E2%89%A50.1.2-blue)](https://github.com/topics/dsh-plugin)
 
-DeepSeek Harness（DSH）的**独立会话管理器**：离线命令行工具，不是插件，零依赖。DSH 便携版、桌面版、标准安装版（`~/.dsh`）和 npm 版都能用。
+DeepSeek Harness（DSH）的**独立会话管理器**：离线命令行工具，不是插件，零依赖。DSH 便携版、桌面版、标准安装版（`~/.dsh`）和 npm 版都能用。原名 `dsh-session-manager`，为了和另一个同名的 DSH 插件区分而改名。
 
 | 功能 | 说明 |
 |---|---|
@@ -21,7 +21,7 @@ DeepSeek Harness（DSH）的**独立会话管理器**：离线命令行工具，
 
 ## 快速开始
 
-**Windows（推荐）：** 从 [Releases](https://github.com/citydirector/dsh-session-manager/releases) 下载 `dsm-win-x64.zip`，解压出 `dsm.exe`（单文件，自带 Node，不用另装任何东西）。
+**Windows（推荐）：** 从 [Releases](https://github.com/citydirector/dsh-sessionctl/releases) 下载 `dsm-win-x64.zip`，解压出 `dsm.exe`（单文件，自带 Node，不用另装任何东西）。
 
 1. 把 `dsm.exe` 放在任意位置（推荐放进 DSH 安装目录，例如 `D:\dsh-desktop\tools\`）。
 2. **先完全退出 DSH（含托盘）。**

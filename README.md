@@ -1,10 +1,10 @@
-# dsh-session-manager
+# dsh-sessionctl
 
 **English** · [简体中文](README.zh-CN.md)
 
-[![Release](https://img.shields.io/github/v/tag/citydirector/dsh-session-manager?sort=semver&label=release)](https://github.com/citydirector/dsh-session-manager/releases) [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE) [![DSH tool](https://img.shields.io/badge/DSH%20tool-%E2%89%A50.1.2-blue)](https://github.com/topics/dsh-plugin)
+[![Release](https://img.shields.io/github/v/tag/citydirector/dsh-sessionctl?sort=semver&label=release)](https://github.com/citydirector/dsh-sessionctl/releases) [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE) [![DSH tool](https://img.shields.io/badge/DSH%20tool-%E2%89%A50.1.2-blue)](https://github.com/topics/dsh-plugin)
 
-A **standalone session manager** for DeepSeek Harness (DSH): an offline command-line tool, not a plugin, with no dependencies. Works with the portable, desktop, standard install (`~/.dsh`) and npm versions of DSH.
+A **standalone session manager** for DeepSeek Harness (DSH): an offline command-line tool, not a plugin, with no dependencies. Works with the portable, desktop, standard install (`~/.dsh`) and npm versions of DSH. Formerly named `dsh-session-manager`; renamed to tell it apart from an unrelated DSH plugin of that name.
 
 | Feature | What it does |
 |---|---|
@@ -21,7 +21,7 @@ Requires Windows (`dsm.exe`) or Node 22.15+ (from source). Handles v0–v4 sessi
 
 ## Quick start
 
-**Windows (recommended):** download `dsm-win-x64.zip` from [Releases](https://github.com/citydirector/dsh-session-manager/releases) and unzip `dsm.exe` (one file with Node built in; nothing else to install).
+**Windows (recommended):** download `dsm-win-x64.zip` from [Releases](https://github.com/citydirector/dsh-sessionctl/releases) and unzip `dsm.exe` (one file with Node built in; nothing else to install).
 
 1. Put `dsm.exe` anywhere (inside the DSH install directory is best, e.g. `D:\dsh-desktop\tools\`).
 2. **Quit DSH completely first, tray icon included.**

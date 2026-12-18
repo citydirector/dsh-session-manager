@@ -1,5 +1,5 @@
 {
-  "name": "dsh-session-manager",
+  "name": "dsh-sessionctl",
   "version": "0.4.4",
   "description": "Standalone offline session manager for DeepSeek Harness (DSH): upgrade old sessions, archive, trash, clean up empty sessions and loops, repair broken tails and hidden sessions. Zero-dependency CLI.",
   "keywords": ["dsh", "deepseek-harness", "session-manager", "cli", "windows"],
@@ -8,5 +8,5 @@
   "engines": { "node": ">=22.15" },
   "scripts": { "test": "node --test test/*.spec.mjs", "build:exe": "node scripts/build-exe.mjs", "smoke:exe": "node scripts/smoke-exe.mjs dist/dsm.exe" },
   "license": "MIT",
-  "repository": "github:citydirector/dsh-session-manager"
+  "repository": "github:citydirector/dsh-sessionctl"
 }
